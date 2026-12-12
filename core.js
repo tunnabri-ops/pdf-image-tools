@@ -64,6 +64,52 @@ export function formatBytes(bytes) {
   return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;
 }
 
+/**
+ * Join PDF.js text items into readable lines. Items carry a transform
+ * matrix; transform[4]/[5] are the x/y position. Items on (nearly) the
+ * same y form one line, ordered left to right.
+ */
+export function joinTextItems(items) {
+  const lines = [];
+  for (const item of items || []) {
+    if (!item || typeof item.str !== "string") continue;
+    const x = item.transform?.[4] ?? 0;
+    const y = item.transform?.[5] ?? 0;
+    let line = lines.find((l) => Math.abs(l.y - y) <= 2);
+    if (!line) {
+      line = { y, parts: [] };
+      lines.push(line);
+    }
+    line.parts.push({ x, str: item.str });
+    if (item.hasEOL) line.y = Number.NEGATIVE_INFINITY; // next item starts a new line
+  }
+  return lines
+    .map((l) => l.parts.sort((a, b) => a.x - b.x).map((p) => p.str).join(" ").replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+/** A page with almost no embedded text is probably a scan that needs OCR. */
+export function pageTextLooksScanned(text) {
+  return String(text || "").replace(/\s/g, "").length < 20;
+}
+
+/** Returns an error message, or null when the password pair is acceptable. */
+export function validatePassword(password, confirm) {
+  if (!password) return "Enter a password.";
+  if (password.length < 4) return "Password must be at least 4 characters.";
+  if (confirm != null && password !== confirm) return "Passwords do not match.";
+  return null;
+}
+
+/** Combine per-page text into one document with page markers. */
+export function buildTextDocument(pages) {
+  return (pages || [])
+    .map((p) => `--- Page ${p.page} ---\n${String(p.text || "").trim()}`)
+    .join("\n\n")
+    .trim();
+}
+
 export function sanitizeFilename(name, fallback = "output") {
   const clean = String(name || "")
     .replace(/\.[a-z0-9]+$/i, "")

@@ -4,6 +4,10 @@ import {
   fitWithin,
   formatBytes,
   sanitizeFilename,
+  joinTextItems,
+  pageTextLooksScanned,
+  validatePassword,
+  buildTextDocument,
 } from "./core.js";
 
 const { PDFDocument } = window.PDFLib;
@@ -159,6 +163,22 @@ function drawToCanvas(img, width, height, rotateDeg = 0, crop = null) {
   ctx.rotate((rotateDeg * Math.PI) / 180);
   ctx.drawImage(img, src.x, src.y, src.w, src.h, -width / 2, -height / 2, width, height);
   return canvas;
+}
+
+// Heavy libraries (encryption, background removal, OCR) load on first use
+// only, so the page itself stays light.
+const loadedScripts = new Map();
+function loadScript(src) {
+  if (!loadedScripts.has(src)) {
+    loadedScripts.set(src, new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = src;
+      s.onload = resolve;
+      s.onerror = () => reject(new Error("Could not load a required library — check your connection and try again."));
+      document.head.append(s);
+    }));
+  }
+  return loadedScripts.get(src);
 }
 
 function showImageResult(out, blob, filename, note) {
@@ -505,15 +525,239 @@ function rotateCropTool(root) {
   });
 }
 
+function passwordTool(root) {
+  root.append(el("h2", null, "PDF Password"),
+    el("p", "sub", "PDF-এ পাসওয়ার্ড দিন অথবা পাসওয়ার্ড খুলুন। Protection uses AES-256 encryption. Removing a password needs the current password — this tool cannot crack or guess one."));
+  const picker = filePicker(root, { accept: "application/pdf", multiple: false, hint: "Drop a PDF here" });
+  const mode = select([["add", "Add password"], ["remove", "Remove password"]], "add");
+  const password = el("input");
+  password.type = "password";
+  password.autocomplete = "new-password";
+  const confirm = el("input");
+  confirm.type = "password";
+  confirm.autocomplete = "new-password";
+  const confirmField = field("Repeat password", confirm);
+  const row = el("div", "row");
+  row.append(field("Action", mode), field("Password", password), confirmField);
+  mode.onchange = () => { confirmField.style.display = mode.value === "add" ? "" : "none"; };
+  const btn = el("button", "primary", "Apply");
+  const status = statusBox(root);
+  const out = el("div", "output");
+  root.append(row, btn, out);
+
+  btn.onclick = async () => {
+    const file = picker.files[0];
+    if (!file) return status.err("Add a PDF first.");
+    if (mode.value === "add") {
+      const problem = validatePassword(password.value, confirm.value);
+      if (problem) return status.err(problem);
+    }
+    btn.disabled = true;
+    status.busy("Loading encryption library…");
+    try {
+      // @cantoo/pdf-lib is a pdf-lib fork with real AES-256 encryption.
+      // It replaces window.PDFLib, but the other tools already captured
+      // their own reference at page load, so they are unaffected.
+      await loadScript("https://cdn.jsdelivr.net/npm/@cantoo/pdf-lib@2.11.1/dist/pdf-lib.min.js");
+      const CantooPDF = window.PDFLib.PDFDocument;
+      const bytes = await file.arrayBuffer();
+      const base = sanitizeFilename(file.name, "document");
+      status.busy("Working…");
+      let blob, filename, note;
+      if (mode.value === "add") {
+        const probe = await CantooPDF.load(bytes, { ignoreEncryption: true });
+        if (probe.isEncrypted) throw new Error("This PDF is already password-protected. Remove its password first.");
+        const doc = await CantooPDF.load(bytes);
+        doc.encrypt({ userPassword: password.value, ownerPassword: password.value });
+        blob = new Blob([await doc.save()], { type: "application/pdf" });
+        filename = `${base}-protected.pdf`;
+        note = `${doc.getPageCount()} pages · ${formatBytes(blob.size)} · keep the password safe, it cannot be recovered`;
+      } else {
+        const probe = await CantooPDF.load(bytes, { ignoreEncryption: true });
+        if (!probe.isEncrypted) throw new Error("This PDF has no password to remove.");
+        let doc;
+        try {
+          doc = await CantooPDF.load(bytes, { password: password.value });
+        } catch {
+          throw new Error("Wrong password — the PDF could not be opened.");
+        }
+        // Saving a decrypted document keeps its encryption, so copy the
+        // pages into a fresh document instead. Bookmarks and form fields
+        // do not carry over.
+        const unlocked = await CantooPDF.create();
+        const pages = await unlocked.copyPages(doc, doc.getPageIndices());
+        pages.forEach((p) => unlocked.addPage(p));
+        blob = new Blob([await unlocked.save()], { type: "application/pdf" });
+        filename = `${base}-unlocked.pdf`;
+        note = `${unlocked.getPageCount()} pages · ${formatBytes(blob.size)} · bookmarks/form fields are not kept`;
+      }
+      out.replaceChildren(el("p", null, note), downloadLink(blob, filename));
+      status.ok("Done.");
+    } catch (e) {
+      status.err(e.message);
+    } finally { btn.disabled = false; }
+  };
+}
+
+function bgRemoveTool(root) {
+  root.append(el("h2", null, "Remove Background"),
+    el("p", "sub", "ছবির ব্যাকগ্রাউন্ড মুছে স্বচ্ছ PNG বানান। Works best with a clear person or object in front."));
+  const note = el("p", "note",
+    "First use downloads an AI model (about 55 MB for Fast, 95 MB for Quality) — after that it is cached in your browser. " +
+    "Large images can take a while, especially on phones. The image itself is never uploaded.");
+  const picker = filePicker(root, { accept: "image/*", multiple: false, hint: "Drop an image here" });
+  const quality = select([["isnet_quint8", "Fast (smaller download)"], ["isnet_fp16", "Quality (bigger download)"]], "isnet_quint8");
+  const row = el("div", "row");
+  row.append(field("Model", quality));
+  const btn = el("button", "primary", "Remove background");
+  const status = statusBox(root);
+  const out = el("div", "output");
+  root.append(note, row, btn, out);
+
+  btn.onclick = async () => {
+    const file = picker.files[0];
+    if (!file) return status.err("Add an image first.");
+    btn.disabled = true;
+    status.busy("Loading background-removal library…");
+    try {
+      const { removeBackground } = await import(
+        "https://cdn.jsdelivr.net/npm/@imgly/background-removal@1.7.0/+esm");
+      const blob = await removeBackground(file, {
+        model: quality.value,
+        output: { format: "image/png" },
+        progress: (key, current, total) => {
+          if (total > 0) {
+            const pct = Math.round((current / total) * 100);
+            status.busy(key.startsWith("fetch")
+              ? `Downloading model… ${pct}%`
+              : `Removing background… ${pct}%`);
+          }
+        },
+      });
+      out.replaceChildren();
+      const img = el("img", "preview checker");
+      img.src = URL.createObjectURL(blob);
+      img.alt = "Image with background removed";
+      out.append(img,
+        el("p", null, `Transparent PNG · ${formatBytes(blob.size)}`),
+        downloadLink(blob, `${sanitizeFilename(file.name, "image")}-no-bg.png`));
+      status.ok("Done.");
+    } catch (e) {
+      status.err(`Background removal failed: ${e.message}. Try a smaller image, or reload and try again — the model download needs a stable connection.`);
+    } finally { btn.disabled = false; }
+  };
+}
+
+function pdfTextTool(root) {
+  root.append(el("h2", null, "PDF to Text"),
+    el("p", "sub", "PDF থেকে লেখা তুলুন। Normal PDFs give their text directly; scanned pages are read with OCR (Bangla + English)."));
+  const note = el("p", "note",
+    "OCR runs in your browser. First OCR use downloads language data (a few MB) and each scanned page takes some seconds. " +
+    "Handwriting and blurry scans will not read well.");
+  const picker = filePicker(root, { accept: "application/pdf", multiple: false, hint: "Drop a PDF here" });
+  const lang = select([["eng+ben", "Bangla + English"], ["ben", "Bangla only"], ["eng", "English only"]], "eng+ben");
+  const forceOcr = el("input");
+  forceOcr.type = "checkbox";
+  const row = el("div", "row");
+  row.append(field("OCR language", lang),
+    (() => { const l = el("label", "check"); l.append(forceOcr, "Use OCR for every page"); return l; })());
+  const btn = el("button", "primary", "Extract text");
+  const status = statusBox(root);
+  const out = el("div", "output");
+  root.append(note, row, btn, out);
+
+  btn.onclick = async () => {
+    const file = picker.files[0];
+    if (!file) return status.err("Add a PDF first.");
+    if (!window.pdfjsLib) return status.err("PDF renderer failed to load — check your connection and reload.");
+    btn.disabled = true;
+    out.replaceChildren();
+    let worker = null;
+    try {
+      let pdf;
+      try {
+        pdf = await window.pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+      } catch (e) {
+        if (e?.name === "PasswordException") {
+          throw new Error("This PDF is password-protected. Remove its password with the PDF Password tool first.");
+        }
+        throw e;
+      }
+      const pages = [];
+      let ocrPages = 0;
+      for (let i = 1; i <= pdf.numPages; i++) {
+        const page = await pdf.getPage(i);
+        let text = "";
+        if (!forceOcr.checked) {
+          status.busy(`Reading page ${i} of ${pdf.numPages}…`);
+          const content = await page.getTextContent();
+          text = joinTextItems(content.items);
+        }
+        if (forceOcr.checked || pageTextLooksScanned(text)) {
+          if (!worker) {
+            status.busy("Loading OCR engine and language data…");
+            await loadScript("https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js");
+            worker = await window.Tesseract.createWorker(lang.value, 1, {
+              workerPath: "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/worker.min.js",
+              corePath: "https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.1",
+              langPath: "https://tessdata.projectnaptha.com/4.0.0",
+            });
+          }
+          status.busy(`OCR page ${i} of ${pdf.numPages}…`);
+          const viewport = page.getViewport({ scale: 2 });
+          const canvas = el("canvas");
+          canvas.width = viewport.width;
+          canvas.height = viewport.height;
+          await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+          const { data } = await worker.recognize(canvas);
+          text = data.text.trim();
+          ocrPages++;
+        }
+        pages.push({ page: i, text });
+      }
+      const full = buildTextDocument(pages);
+      const area = el("textarea", "textout");
+      area.value = full;
+      area.rows = 14;
+      area.readOnly = true;
+      const copyBtn = el("button", "secondary", "Copy text");
+      copyBtn.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(full);
+          status.ok("Text copied.");
+        } catch {
+          area.select();
+          status.err("Copy was blocked by the browser — the text is selected, press Ctrl+C.");
+        }
+      };
+      const blob = new Blob([full], { type: "text/plain;charset=utf-8" });
+      const btnRow = el("div", "btnrow");
+      btnRow.append(copyBtn, downloadLink(blob, `${sanitizeFilename(file.name, "document")}.txt`, "Download .txt"));
+      out.append(area, btnRow);
+      status.ok(ocrPages
+        ? `Done — ${pdf.numPages} pages (${ocrPages} read with OCR).`
+        : `Done — ${pdf.numPages} pages, text taken directly from the PDF.`);
+    } catch (e) {
+      status.err(e.message);
+    } finally {
+      if (worker) await worker.terminate().catch(() => {});
+      btn.disabled = false;
+    }
+  };
+}
+
 const TOOLS = [
   { id: "merge", icon: "⧉", name: "Merge PDF", bn: "PDF জোড়া দিন", run: mergeTool },
   { id: "split", icon: "✂", name: "Split PDF", bn: "PDF আলাদা করুন", run: splitTool },
   { id: "img2pdf", icon: "▦", name: "Images to PDF", bn: "ছবি থেকে PDF", run: imagesToPdfTool },
   { id: "pdf2img", icon: "▤", name: "PDF to Images", bn: "PDF থেকে ছবি", run: pdfToImagesTool },
+  { id: "password", icon: "⛨", name: "PDF Password", bn: "পাসওয়ার্ড দিন / খুলুন", run: passwordTool },
+  { id: "pdftext", icon: "Aa", name: "PDF to Text", bn: "PDF থেকে লেখা", run: pdfTextTool },
   { id: "resize", icon: "⇲", name: "Resize", bn: "মাপ বদলান", run: resizeTool },
   { id: "compress", icon: "◍", name: "Compress", bn: "সাইজ কমান", run: compressTool },
   { id: "convert", icon: "⇄", name: "Convert", bn: "ফরম্যাট বদলান", run: convertTool },
   { id: "rotate", icon: "⟳", name: "Rotate & Crop", bn: "ঘোরান / কাটুন", run: rotateCropTool },
+  { id: "bgremove", icon: "◐", name: "Remove Background", bn: "ব্যাকগ্রাউন্ড মুছুন", run: bgRemoveTool },
 ];
 
 function openTool(id) {
